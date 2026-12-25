@@ -9,7 +9,7 @@ Detailed diagrams showing how rules, modes, skills, and MCP tools interact.
 ```mermaid
 flowchart TB
     subgraph USER["👤 USER INPUT"]
-        TRIGGER[Trigger keyword<br/>"init", "ask", "plan", etc.]
+        TRIGGER["Trigger keyword<br/>#quot;init#quot;, #quot;ask#quot;, #quot;plan#quot;, etc."]
     end
 
     subgraph RULES["📜 ALWAYS-APPLIED RULES"]
@@ -290,7 +290,7 @@ flowchart TB
 ```mermaid
 flowchart LR
     subgraph TRIGGERS["Trigger Sources"]
-        USER[User: "use X skill"]
+        USER["User: #quot;use X skill#quot;"]
         MODE[Mode auto-invoke]
         SKILL[Skill chaining]
     end
