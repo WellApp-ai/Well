@@ -61,11 +61,16 @@ Arguments:
   file-path              Invoice/receipt file path (image or PDF)
 
 Options:
-  -v, --vendor [vendor]  AI vendor
-  -m, --model [model]    AI model
-  -k, --key [key]        AI key
-  -p, --pretty           Output pretty JSON (default: false)
-  -h, --help             display help for command
+  -v, --vendor [vendor]             AI vendor
+  -m, --model [model]               AI model
+  -k, --key [key]                   AI key
+  -p, --pretty                      Output pretty JSON (default: false)
+  --locale <locale>                 Normalize regional dates, currencies and amounts for a BCP-47 locale (e.g. en-IN)
+  --confidence-threshold <threshold>  Tag records with needs_review/review_reasons below this confidence (0-1)
+  --ocr-language <languages>        Run Tesseract OCR on images with these language packs (e.g. eng, mar+hin+eng)
+  --dedupe                          Skip extraction for files already seen by SHA-256 hash (default: false)
+  --dedupe-store <path>             Dedupe ledger path (implies --dedupe)
+  -h, --help                        display help for command
 ```
 
 ### CLI Options Reference
@@ -76,6 +81,11 @@ Options:
 | `-m` | `--model` | string | No | Vendor default | AI model to use | `-m gpt-4o` |
 | `-k` | `--key` | string | Yes* | - | AI API key | `-k sk-123...` |
 | `-p` | `--pretty` | boolean | No | `false` | Pretty print JSON output | `-p` |
+| | `--locale` | string | No | - | Opt-in: normalize regional dates, currencies and amounts for a BCP-47 locale | `--locale en-IN` |
+| | `--confidence-threshold` | number | No | - | Opt-in: tag records with `needs_review`/`review_reasons` below this confidence (0-1) | `--confidence-threshold 0.8` |
+| | `--ocr-language` | string | No | - | Opt-in: run Tesseract OCR on images with these language packs | `--ocr-language mar+hin+eng` |
+| | `--dedupe` | boolean | No | `false` | Opt-in: skip extraction for files already seen (SHA-256 file hash) | `--dedupe` |
+| | `--dedupe-store` | string | No | `.ai-invoice-extractor-dedupe.json` | Opt-in: dedupe ledger path (implies `--dedupe`) | `--dedupe-store .cache/invoices.json` |
 | `-h` | `--help` | - | No | - | Display help information | `-h` |
 
 **\* Required unless provided via environment variable**
@@ -105,8 +115,13 @@ cp .env.example .env
 | `EXTRACTOR_MODEL` | string | Vendor default | AI model | `gpt-4o` |
 | `EXTRACTOR_API_KEY` | string | - | AI API key | `sk-123...` |
 | `EXTRACTOR_DEBUG` | boolean | `false` | Enable debug logs | `true` |
+| `EXTRACTOR_LOCALE` | string | - | Opt-in: normalize regional dates, currencies and amounts for a BCP-47 locale | `en-IN` |
+| `EXTRACTOR_CONFIDENCE_THRESHOLD` | number | - | Opt-in: tag records with `needs_review`/`review_reasons` below this confidence (0-1) | `0.8` |
+| `EXTRACTOR_OCR_LANGUAGE` | string | - | Opt-in: run Tesseract OCR on images with these language packs | `mar+hin+eng` |
+| `EXTRACTOR_DEDUPE` | boolean | `false` | Opt-in: skip extraction for files already seen (SHA-256 file hash) | `true` |
+| `EXTRACTOR_DEDUPE_STORE` | string | `.ai-invoice-extractor-dedupe.json` | Opt-in: dedupe ledger path (setting it also enables dedupe) | `.cache/invoices.json` |
 
-**Precedence:** CLI options override environment variables. For example, if `EXTRACTOR_VENDOR=openai` but you specify `-v mistral`, the CLI will use Mistral.
+**Precedence:** CLI options override environment variables. For example, if `EXTRACTOR_VENDOR=openai` but you specify `-v mistral`, the CLI will use Mistral. All processing options are off unless explicitly set, so default output stays unchanged.
 
 ### Usage Examples
 
@@ -175,6 +190,89 @@ npx ai-invoice-extractor -k sk-key invoice.pdf > output.json
 # Pipe to other tools
 npx ai-invoice-extractor -k sk-key invoice.pdf | jq '.total'
 ```
+
+### Opt-in Processing Options
+
+All four capabilities below are opt-in. When they are not configured, the CLI and library keep their existing default behavior and output shape.
+
+#### Regional normalization (`--locale` / `EXTRACTOR_LOCALE`)
+
+```sh
+npx ai-invoice-extractor -k sk-key --locale en-IN invoice.png
+```
+
+- Dates in `DD/MM/YYYY` and `DD-MM-YYYY` format are normalized to ISO-8601 (`YYYY-MM-DD`). Month-first locales such as `en-US` are respected.
+- Currency symbols/codes such as `₹`, `Rs.` and `INR` are mapped to ISO-4217 codes (`INR`); other common symbols are mapped too.
+- Grouped amounts are converted to plain decimals, including Indian grouping: `1,00,000.00` → `100000.00`.
+- Invalid dates (for example `31/02/2025`) never throw: they are left unchanged and reported in `review_reasons` as `invalid_date:<field>`. Without a locale, genuinely ambiguous dates are left unchanged and reported as `ambiguous_date:<field>`.
+
+#### Confidence review tagging (`--confidence-threshold` / `EXTRACTOR_CONFIDENCE_THRESHOLD`)
+
+```sh
+npx ai-invoice-extractor -k sk-key --confidence-threshold 0.8 invoice.png
+```
+
+When enabled, the extraction result gains:
+
+```json
+{
+  "needs_review": true,
+  "review_reasons": [
+    "low_confidence:total_amount (0.4 < 0.8)",
+    "missing_required_field:invoice_number"
+  ]
+}
+```
+
+Fields below the threshold are listed as `low_confidence:<path>`. Missing or blank required invoice fields (`invoice_number`, `issue_date`, `total_amount`, `currency`, `supplier.name`) are listed as `missing_required_field:<path>`. When nothing needs review the result still includes `"needs_review": false` and `"review_reasons": []`.
+
+#### Configurable OCR language (`--ocr-language` / `EXTRACTOR_OCR_LANGUAGE`)
+
+```sh
+# Requires Tesseract and the mar/hin/eng language packs on PATH
+npx ai-invoice-extractor -k sk-key --ocr-language mar+hin+eng receipt.png
+```
+
+- Languages are validated as three-letter Tesseract codes joined by `+` (for example `eng`, `hin`, `mar`, `chi_sim`, `mar+hin+eng`).
+- For image inputs, Tesseract runs first and its recognized text is sent to the AI model along with the extraction prompt. Text and PDF inputs continue through their existing paths.
+- Missing `tesseract` binaries or language packs fail with a clear validation error instead of silently falling back. Without `--ocr-language`, images are sent directly to the model exactly as before.
+
+#### SHA-256 file-hash dedupe (`--dedupe` / `--dedupe-store`)
+
+```sh
+npx ai-invoice-extractor -k sk-key --dedupe invoice.png
+# later, even for a renamed copy with identical bytes:
+npx ai-invoice-extractor -k sk-key --dedupe invoice-copy.png
+```
+
+When dedupe is enabled, output is wrapped in an envelope that makes the status explicit:
+
+```json
+{
+  "status": "duplicate",
+  "hash": "<sha256 hex digest of the file bytes>",
+  "data": { "...": "cached extraction result" }
+}
+```
+
+The first run returns `"status": "processed"` and records the result in the JSON ledger (default `.ai-invoice-extractor-dedupe.json`, override with `--dedupe-store`). Subsequent files with the same SHA-256 hash return `"status": "duplicate"` without calling the AI provider. Only successful extractions are recorded. Without `--dedupe`, the output remains the plain extraction result and no ledger is touched.
+
+#### Programmatic usage
+
+```ts
+const data = await extractor.analyseFile({
+  path: 'receipt.png',
+  prompt: 'EXTRACT_INVOICE',
+  output: invoiceOutputSchema,
+  options: {
+    locale: 'en-IN',
+    confidenceThreshold: 0.8,
+    ocrLanguage: 'mar+hin+eng' // optional; requires Tesseract on PATH
+  }
+})
+```
+
+All `options` are optional; omitting them keeps the original behavior.
 
 ### Error Handling
 

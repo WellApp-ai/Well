@@ -19,16 +19,31 @@ import type {
   PromptId
 } from "../types.js"
 import { FileUtils } from "../utils/file.js"
+import { OcrError, type OcrRunner, runTesseractOcr } from "../utils/ocr.js"
+import { extractionOptionsSchema } from "../utils/options.js"
+import { postProcessExtraction } from "../utils/review.js"
 import { StringUtils } from "../utils/string.js"
 
 // ==============================
 // Types
 // ==============================
 
+export type AnalyseFileOptions = {
+  /** Normalize regional dates, currencies and grouped amounts. */
+  locale?: string
+  /** Tag records with needs_review/review_reasons when confidence is below this value. */
+  confidenceThreshold?: number
+  /** Run optional Tesseract OCR on images using these language packs (e.g. "mar+hin+eng"). */
+  ocrLanguage?: string
+  /** Injectable OCR runner for tests or custom preprocessing. */
+  ocrRunner?: OcrRunner
+}
+
 type AnalyseFilePathInput<O = z.ZodSchema> = {
   path: string
   prompt: PromptId | AnyString
   output: z.ZodType<O>
+  options?: AnalyseFileOptions
 }
 
 // ==============================
@@ -50,7 +65,7 @@ export abstract class BaseExtractor implements IExtractor {
   // ==============================
 
   async analyseFile<O>(input: AnalyseFilePathInput<O>): Promise<O> {
-    const { path, prompt = "EXTRACT_INVOICE", output } = input
+    const { path, prompt = "EXTRACT_INVOICE", output, options } = input
 
     const context: ErrorContext = {
       operation: "analyseFile",
@@ -64,6 +79,15 @@ export abstract class BaseExtractor implements IExtractor {
     }
 
     try {
+      const parsedOptions = extractionOptionsSchema.safeParse(options ?? {})
+      if (!parsedOptions.success) {
+        const message = parsedOptions.error.issues
+          .map(issue => (issue.path.length ? `${issue.path.join(".")}: ${issue.message}` : issue.message))
+          .join("; ")
+        throw new ValidationError(message, context)
+      }
+      const { locale, confidenceThreshold, ocrLanguage } = parsedOptions.data
+
       // Get file data. Anything wrong with the input file is the caller's
       // error (exit code 1), not a processing failure (exit code 2).
       const file = FileUtils.getMetadata(path)
@@ -99,6 +123,23 @@ export abstract class BaseExtractor implements IExtractor {
         )
       }
 
+      // Optional OCR preprocessing (images only).
+      // Without ocrLanguage the original image is sent to the model unchanged.
+      let ocrText: string | undefined
+      if (ocrLanguage && file.fileType === "image") {
+        try {
+          const runner = options?.ocrRunner ?? runTesseractOcr
+          ocrText = await runner({ image: buffer, mimeType: file.mimeType, language: ocrLanguage })
+          logger.debug(`OCR extracted ${ocrText.length} characters (languages: ${ocrLanguage})`)
+        } catch (error: unknown) {
+          if (error instanceof OcrError) {
+            if (error.reason === "failed") throw new ProcessingError("OCR", context, error.message)
+            throw new ValidationError(error.message, context, `OCR language: ${ocrLanguage}`)
+          }
+          throw error
+        }
+      }
+
       logger.info(`Analyzing ${file.filename}…`)
 
       // Call LLM
@@ -110,11 +151,16 @@ export abstract class BaseExtractor implements IExtractor {
 
         const content = [
           file.fileType === "image"
-            ? {
-                type: "image" as const,
-                image: fileUrl,
-                mediaType: file.mimeType
-              }
+            ? ocrText !== undefined
+              ? {
+                  type: "text" as const,
+                  text: ocrText
+                }
+              : {
+                  type: "image" as const,
+                  image: fileUrl,
+                  mediaType: file.mimeType
+                }
             : file.fileType === "text"
               ? {
                   type: "text" as const,
@@ -148,7 +194,7 @@ export abstract class BaseExtractor implements IExtractor {
             system: instructions,
             messages: [{ role: "user", content }]
           })
-          return object
+          return postProcessExtraction(object, { locale, confidenceThreshold })
         }
 
         const { object } = await generateObject({
@@ -157,7 +203,7 @@ export abstract class BaseExtractor implements IExtractor {
           system: instructions,
           prompt: buffer.toString()
         })
-        return object
+        return postProcessExtraction(object, { locale, confidenceThreshold })
       } catch (error: unknown) {
         if (error instanceof BaseError) {
           throw error // Re-throw our custom errors
