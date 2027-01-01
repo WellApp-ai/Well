@@ -3,12 +3,16 @@ import { Command } from "commander"
 import figlet from "figlet"
 import { z } from "zod"
 import { BaseError } from "../../shared/errors/base.js"
+import type { AnalyseFileOptions } from "./extractors/extractor.js"
 import { Extractor } from "./extractors/index.js"
 import { config } from "./libs/config.js"
 import { logger } from "./libs/logger.js"
 import { invoiceOutputSchema } from "./prompts/extract-invoice.prompt.js"
 import type { AiConfig } from "./types.js"
 import { ConfigUtils } from "./utils/config.js"
+import { type DedupeEntry, DedupeStore, FileHashUtils } from "./utils/dedupe.js"
+import { FileUtils } from "./utils/file.js"
+import { confidenceThresholdSchema, localeSchema, ocrLanguageSchema } from "./utils/options.js"
 import { StringUtils } from "./utils/string.js"
 
 export type CliOptions = z.infer<typeof CliOptions>
@@ -18,7 +22,13 @@ export const CliOptions = z.object({
   // A blank key is the same as no key: the vendor would reject it later with a
   // less helpful message and a worse exit code.
   key: z.string().trim().min(1, "API key must not be blank").optional(),
-  pretty: z.boolean().default(false)
+  pretty: z.boolean().default(false),
+  // Opt-in processing options (all undefined/false by default).
+  locale: localeSchema.optional(),
+  confidenceThreshold: confidenceThresholdSchema.optional(),
+  ocrLanguage: ocrLanguageSchema.optional(),
+  dedupe: z.boolean().default(false),
+  dedupeStore: z.string().trim().min(1, "Dedupe store path must not be blank").optional()
 })
 
 export async function main(argv: string[]) {
@@ -37,6 +47,18 @@ export async function main(argv: string[]) {
     .option("-k, --key [key]", "AI key")
     // other options
     .option("-p, --pretty", "Output pretty JSON", false)
+    // opt-in processing options (defaults preserve existing behavior)
+    .option("--locale <locale>", "Normalize regional dates, currencies and amounts for a BCP-47 locale (e.g. en-IN)")
+    .option(
+      "--confidence-threshold <threshold>",
+      "Tag records with needs_review/review_reasons below this confidence (0-1)"
+    )
+    .option(
+      "--ocr-language <languages>",
+      "Run Tesseract OCR on images with these language packs (e.g. eng, hin, mar+hin+eng)"
+    )
+    .option("--dedupe", "Skip extraction for files already seen by SHA-256 hash", false)
+    .option("--dedupe-store <path>", "Dedupe ledger path (implies --dedupe)")
     .exitOverride(err => {
       // Commander exits 0 for --help and --version, 1 for usage errors.
       exitCode = err.exitCode
@@ -52,7 +74,12 @@ export async function main(argv: string[]) {
         vendor: options.vendor,
         model: options.model,
         key: options.key,
-        pretty: options.pretty
+        pretty: options.pretty,
+        locale: options.locale,
+        confidenceThreshold: options.confidenceThreshold,
+        ocrLanguage: options.ocrLanguage,
+        dedupe: options.dedupe,
+        dedupeStore: options.dedupeStore
       } satisfies CliOptions)
 
       if (!parsedCliOptions.success) {
@@ -89,36 +116,112 @@ export async function main(argv: string[]) {
         `Using ${mergedAiConfig.vendor}:${mergedAiConfig.model} with API key ${StringUtils.mask(mergedAiConfig.apiKey)}`
       )
 
+      // Resolve opt-in processing options (CLI overrides environment).
+      // ---------------------------
+      const cliOptions = parsedCliOptions.data
+      const processingConfig = config.processing
+      const locale = cliOptions.locale ?? processingConfig.locale
+      const confidenceThreshold = cliOptions.confidenceThreshold ?? processingConfig.confidenceThreshold
+      const ocrLanguage = cliOptions.ocrLanguage ?? processingConfig.ocrLanguage
+      const dedupe = cliOptions.dedupe || cliOptions.dedupeStore !== undefined || processingConfig.dedupe
+      const dedupeStorePath = cliOptions.dedupeStore ?? processingConfig.dedupeStorePath
+
+      const extractionOptions: AnalyseFileOptions = {}
+      if (locale !== undefined) extractionOptions.locale = locale
+      if (confidenceThreshold !== undefined) extractionOptions.confidenceThreshold = confidenceThreshold
+      if (ocrLanguage !== undefined) extractionOptions.ocrLanguage = ocrLanguage
+      const hasExtractionOptions = Object.keys(extractionOptions).length > 0
+
       // Start data extraction
       // ---------------------------
       const extractor = Extractor.create(mergedAiConfig)
 
-      try {
-        const data = await extractor.analyseFile({
-          path: filePath,
-          prompt: "EXTRACT_INVOICE",
-          output: invoiceOutputSchema
-        })
+      let dedupeStore: DedupeStore | undefined
+      let fileHash: string | undefined
+      let extractedData: unknown
+      let isDuplicate = false
 
-        if (options.pretty) {
-          stdout.push(`\n${JSON.stringify(data, null, 2)}\n\n`)
-        } else {
-          stdout.push(`\n${JSON.stringify(data)}\n\n`)
+      if (dedupe) {
+        let buffer: Buffer
+        try {
+          buffer = FileUtils.readFileSync(filePath)
+        } catch {
+          stderr.push(`File not found or not readable: ${filePath}`)
+          exitCode = 1
+          return
         }
-      } catch (error) {
-        if (error instanceof BaseError) {
-          stderr.push(`Error ${error.code}: ${error.userMessage}`)
-          if (error.recovery.type === "retry") {
-            stderr.push(`Recovery: ${error.recovery.description}`)
-          }
-          if (error.technicalDetails && process.env.DEBUG) {
-            stderr.push(`Technical details: ${error.technicalDetails}`)
-          }
-          exitCode = Math.floor(error.statusCode / 100) === 4 ? 1 : 2
-        } else {
-          stderr.push(`Unexpected error: ${(error as Error).message}`)
-          exitCode = 2
+        fileHash = FileHashUtils.sha256(buffer)
+        dedupeStore = new DedupeStore(dedupeStorePath)
+
+        let cached: DedupeEntry | undefined
+        try {
+          cached = dedupeStore.lookup(fileHash)
+        } catch (error) {
+          stderr.push(error instanceof Error ? error.message : String(error))
+          exitCode = 1
+          return
         }
+
+        if (cached) {
+          isDuplicate = true
+          extractedData = cached.data
+          logger.debug(`Duplicate file detected (sha256: ${fileHash}); returning cached result`)
+        }
+      }
+
+      if (!isDuplicate) {
+        try {
+          const data = await extractor.analyseFile({
+            path: filePath,
+            prompt: "EXTRACT_INVOICE",
+            output: invoiceOutputSchema,
+            ...(hasExtractionOptions ? { options: extractionOptions } : {})
+          })
+          extractedData = data
+
+          if (dedupe && dedupeStore && fileHash) {
+            try {
+              dedupeStore.record(fileHash, {
+                path: filePath,
+                processedAt: new Date().toISOString(),
+                data
+              })
+            } catch (error) {
+              stderr.push(error instanceof Error ? error.message : String(error))
+              exitCode = 2
+              return
+            }
+          }
+        } catch (error) {
+          if (error instanceof BaseError) {
+            stderr.push(`Error ${error.code}: ${error.userMessage}`)
+            if (error.recovery.type === "retry") {
+              stderr.push(`Recovery: ${error.recovery.description}`)
+            }
+            if (error.technicalDetails && process.env.DEBUG) {
+              stderr.push(`Technical details: ${error.technicalDetails}`)
+            }
+            exitCode = Math.floor(error.statusCode / 100) === 4 ? 1 : 2
+          } else {
+            stderr.push(`Unexpected error: ${(error as Error).message}`)
+            exitCode = 2
+          }
+          return
+        }
+      }
+
+      const output = dedupe
+        ? {
+            status: isDuplicate ? "duplicate" : "processed",
+            hash: fileHash,
+            data: extractedData
+          }
+        : extractedData
+
+      if (options.pretty) {
+        stdout.push(`\n${JSON.stringify(output, null, 2)}\n\n`)
+      } else {
+        stdout.push(`\n${JSON.stringify(output)}\n\n`)
       }
     })
 
